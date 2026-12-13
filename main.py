@@ -17,20 +17,104 @@ harvest sells into strength. Equity profit lock: once net is large, a
 give-back of a quarter of peak profit stops new risk (R1), while the
 guardrail pacer still guarantees >=20 round trips of >=0.01 SOL.
 Deterministic, stdlib only, no network.
+
+Robustness: every external field is coerced defensively (types, missing
+or null values, alternate field names, huge/non-finite numbers, unhashable
+ids, non-dict lines). A malformed batch still gets a valid reply; the
+process never exits on bad input.
 """
 import json
+import math
 import sys
 from collections import deque
+from datetime import datetime, timezone
 
 SOL = 1_000_000_000
 TX_FEE = 105_000  # lamports per order, from hello fees when present
+MAX_NUM = 1e30    # clamp for any external magnitude (float-safe)
+
+
+def num(v, default=0.0):
+    """Coerce any JSON value to a finite float; junk -> default."""
+    if isinstance(v, bool) or v is None:
+        return default
+    try:
+        x = float(v.strip()) if isinstance(v, str) else float(v)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if not math.isfinite(x):
+        return default
+    return max(-MAX_NUM, min(MAX_NUM, x))
 
 
 def u64(v):
-    try:
-        return int(v)
-    except (TypeError, ValueError):
+    """Coerce to a non-negative int, exact for int/digit-string input."""
+    if isinstance(v, bool) or v is None:
         return 0
+    if isinstance(v, int):
+        return max(0, min(v, 10 ** 30))
+    if isinstance(v, str):
+        s = v.strip()
+        try:
+            return max(0, min(int(s), 10 ** 30))
+        except ValueError:
+            pass
+    x = num(v)
+    return int(x) if x > 0 else 0
+
+
+def as_dict(v):
+    return v if isinstance(v, dict) else {}
+
+
+def as_list(v):
+    if isinstance(v, (list, tuple)):
+        return list(v)
+    if isinstance(v, dict):
+        return list(v.values())
+    return []
+
+
+def sid(v):
+    """Coerce an id (mint/user/client_id) to a hashable string or None."""
+    if isinstance(v, str):
+        return v if 0 < len(v) <= 4096 else None
+    if isinstance(v, int) and not isinstance(v, bool):
+        return str(v)
+    return None
+
+
+def first(d, *keys):
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    return None
+
+
+def ts_of(ev):
+    """Event timestamp in seconds; accepts s/ms/us numbers and ISO strings."""
+    raw = first(ev, "timestamp", "block_time", "ts", "time")
+    if isinstance(raw, str) and ("T" in raw or "-" in raw):
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return max(0.0, dt.timestamp())
+        except (ValueError, OverflowError, OSError):
+            return 0.0
+    x = num(raw)
+    if x > 1e15:
+        x /= 1e6
+    elif x > 1e12:
+        x /= 1e3
+    return max(0.0, x)
+
+
+def price_of(vs, vt):
+    if vs <= 0 or vt <= 0:
+        return 0.0
+    p = vs / vt
+    return p if math.isfinite(p) and 0 < p <= 1e9 else 0.0
 
 
 class Mint:
@@ -49,10 +133,10 @@ class Mint:
         self.rq = 0.0  # real quote reserve, SOL
         self.last_ts = ts
         self.last_slot = slot
-        self.trades = deque()  # (ts, is_buy, sol, user)
+        self.trades = deque(maxlen=4000)  # (ts, is_buy, sol, user)
         self.complete = False
         self.creator_sold = 0.0
-        self.hist = deque()  # (ts, price) sparse
+        self.hist = deque(maxlen=512)  # (ts, price) sparse
 
 
 class Pos:
@@ -69,16 +153,22 @@ class Pos:
 
 class Bot:
     def __init__(self, hello):
-        caps = hello.get("caps") or {}
-        self.max_pos = int(caps.get("max_open_positions") or 5)
-        self.cap_bps = int(caps.get("max_order_bps_of_real_reserve") or 100)
-        self.max_orders = int(caps.get("max_orders_per_batch") or 16)
-        fees = hello.get("fees") or {}
+        hello = as_dict(hello)
+        caps = as_dict(first(hello, "caps", "limits"))
+        self.max_pos = int(min(5, max(1, num(caps.get("max_open_positions"), 5) or 5)))
+        self.cap_bps = int(min(100, max(1, num(caps.get("max_order_bps_of_real_reserve"), 100) or 100)))
+        self.max_orders = int(min(16, max(1, num(caps.get("max_orders_per_batch"), 16) or 16)))
+        fees = as_dict(hello.get("fees"))
         self.tx_fee = u64(fees.get("base_fee_lamports")) + u64(fees.get("priority_fee_lamports")) or TX_FEE
-        self.capital = u64((hello.get("capital") or {}).get("lamports")) or 10 * SOL
+        cap_raw = hello.get("capital")
+        if isinstance(cap_raw, dict):
+            cap_raw = first(cap_raw, "lamports", "amount", "quote_lamports")
+        if cap_raw is None:
+            cap_raw = first(hello, "capital_lamports", "starting_lamports")
+        self.capital = min(u64(cap_raw) or 10 * SOL, 10 ** 15)
         self.mints = {}
         self.pos = {}          # mint -> Pos (our intent; account is truth for size)
-        self.pending = {}      # client_id -> (side, mint, amount)
+        self.pending = {}      # client_id -> (side, mint, amount, batch_no)
         self.pending_mint = {}  # mint -> set of sides pending
         self.round_trips = set()
         self.bought = {}       # mint -> lamports bought filled
@@ -90,6 +180,7 @@ class Bot:
         self.entry_times = deque()
         self.locked = False
         self.seq = 0
+        self.batch_no = 0
 
     # ---------- state updates ----------
     def _mint(self, mint, creator, ts, slot):
@@ -97,46 +188,55 @@ class Bot:
         if m is None:
             m = Mint(mint, creator, ts, slot)
             self.mints[mint] = m
+        elif m.creator is None and creator is not None:
+            m.creator = creator
         return m
 
+    def _reserves(self, ev, m):
+        vs = u64(first(ev, "virtual_sol_reserves", "virtual_quote_reserves"))
+        vt = u64(ev.get("virtual_token_reserves"))
+        p = price_of(vs, vt)
+        if p > 0:
+            m.price = p
+            if m.peak == 0 or p > m.peak:
+                m.peak = p
+            if m.trough == 0 or p < m.trough:
+                m.trough = p
+        rq_raw = first(ev, "real_quote_reserves", "real_sol_reserves")
+        if rq_raw is not None:
+            m.rq = min(u64(rq_raw) / SOL, 1e7)
+        return p
+
     def on_event(self, ev, slot):
-        kind = ev.get("event")
-        mint = ev.get("mint")
-        if not mint:
+        if not isinstance(ev, dict):
             return
-        ts = ev.get("timestamp") or ev.get("block_time") or 0
+        mint = sid(ev.get("mint"))
+        if mint is None:
+            return
+        kind = ev.get("event")
+        kind = kind if isinstance(kind, str) else ""
+        ts = ts_of(ev)
         if self.start_ts is None and ts:
             self.start_ts = ts
         if kind == "CreateEvent":
-            m = self._mint(mint, ev.get("creator") or ev.get("user"), ts, slot)
-            vs = u64(ev.get("virtual_sol_reserves")) or u64(ev.get("virtual_quote_reserves"))
-            vt = u64(ev.get("virtual_token_reserves"))
-            if vs and vt:
-                m.price = vs / vt
-                m.peak = m.trough = m.price
-            m.rq = u64(ev.get("real_quote_reserves")) / SOL
+            m = self._mint(mint, sid(first(ev, "creator", "user")), ts, slot)
+            self._reserves(ev, m)
             m.last_ts, m.last_slot = ts, slot
         elif kind == "TradeEvent":
-            m = self._mint(mint, ev.get("creator"), ts, slot)
-            vs = u64(ev.get("virtual_sol_reserves")) or u64(ev.get("virtual_quote_reserves"))
-            vt = u64(ev.get("virtual_token_reserves"))
-            if vs and vt:
-                m.price = vs / vt
-                if m.peak == 0 or m.price > m.peak:
-                    m.peak = m.price
-                if m.trough == 0 or m.price < m.trough:
-                    m.trough = m.price
+            m = self._mint(mint, sid(ev.get("creator")), ts, slot)
+            if self._reserves(ev, m) > 0:
                 if not m.hist or ts - m.hist[-1][0] >= 15:
                     m.hist.append((ts, m.price))
                     while m.hist and ts - m.hist[0][0] > 1800:
                         m.hist.popleft()
-            m.rq = (u64(ev.get("real_quote_reserves")) or u64(ev.get("real_sol_reserves"))) / SOL
-            sol = u64(ev.get("sol_amount")) / SOL
-            is_buy = bool(ev.get("is_buy"))
-            m.trades.append((ts, is_buy, sol, ev.get("user")))
+            sol = min(u64(first(ev, "sol_amount", "quote_lamports", "quote_amount")) / SOL, 1e6)
+            raw_buy = first(ev, "is_buy", "isBuy")
+            is_buy = raw_buy if isinstance(raw_buy, bool) else ev.get("side") == "buy"
+            user = sid(ev.get("user"))
+            m.trades.append((ts, is_buy, sol, user))
             while m.trades and ts - m.trades[0][0] > 900:
                 m.trades.popleft()
-            if not is_buy and ev.get("user") and ev.get("user") == m.creator:
+            if not is_buy and user is not None and user == m.creator:
                 m.creator_sold += sol
             m.last_ts, m.last_slot = ts, slot
         elif kind == "CompleteEvent":
@@ -145,23 +245,37 @@ class Bot:
                 m.complete = True
 
     def on_fills(self, fills):
-        for f in fills or []:
-            cid = f.get("client_id") or ""
+        for f in as_list(fills):
+            if not isinstance(f, dict):
+                continue
+            cid = sid(f.get("client_id")) or ""
             pend = self.pending.pop(cid, None)
             if pend:
                 sides = self.pending_mint.get(pend[1])
                 if sides:
                     sides.discard(pend[0])
-            if f.get("status") != "filled":
+            if f.get("status") not in ("filled", "success"):
                 continue
-            mint = f.get("mint")
-            q = u64(f.get("quote_lamports"))
+            mint = sid(f.get("mint"))
+            if mint is None:
+                continue
+            q = u64(first(f, "quote_lamports", "quote_amount"))
             if f.get("side") == "buy":
                 self.bought[mint] = self.bought.get(mint, 0) + q
-            else:
+            elif f.get("side") == "sell":
                 self.sold[mint] = self.sold.get(mint, 0) + q
                 if self.bought.get(mint, 0) >= SOL // 100 and q > 0:
                     self.round_trips.add(mint)
+
+    def _expire_pending(self):
+        # A fill that never arrives must not block a mint forever.
+        stale = [cid for cid, p in self.pending.items()
+                 if self.batch_no - p[3] > 60]
+        for cid in stale:
+            side, mint = self.pending.pop(cid)[:2]
+            sides = self.pending_mint.get(mint)
+            if sides:
+                sides.discard(side)
 
     # ---------- helpers ----------
     def flow(self, m, now, window):
@@ -188,43 +302,80 @@ class Bot:
                 break
         return best
 
-    def equity(self, account):
-        cash = u64(account.get("cash_lamports"))
+    @staticmethod
+    def positions_of(account):
+        raw = account.get("positions")
+        rows = []
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    row = dict(v)
+                    row.setdefault("mint", k)
+                    rows.append(row)
+        elif isinstance(raw, (list, tuple)):
+            rows = [p for p in raw if isinstance(p, dict)]
+        held = {}
+        for p in rows:
+            mint = sid(p.get("mint"))
+            tokens = u64(first(p, "token_amount", "amount", "tokens"))
+            if mint is None or tokens <= 0:
+                continue
+            held[mint] = {"mint": mint, "token_amount": tokens,
+                          "cost_lamports": u64(first(p, "cost_lamports", "cost", "quote_lamports"))}
+        return held
+
+    def equity(self, account, held):
+        cash = u64(first(account, "cash_lamports", "lamports", "balance_lamports", "cash"))
         total = float(cash)
-        for p in account.get("positions") or []:
-            m = self.mints.get(p.get("mint"))
+        for mint, p in held.items():
+            m = self.mints.get(mint)
             if m and m.price > 0:
-                total += u64(p.get("token_amount")) * m.price
+                total += min(p["token_amount"] * m.price, MAX_NUM)
             else:
-                total += u64(p.get("cost_lamports"))
+                total += p["cost_lamports"]
         return total, cash
 
     # ---------- decision ----------
     def decide(self, batch):
-        slot = batch.get("slot") or 0
-        seq = batch.get("seq") or 0
+        batch = as_dict(batch)
+        self.batch_no += 1
+        seq = batch.get("seq")
+        if not isinstance(seq, (int, float, str)) or isinstance(seq, bool):
+            seq = 0
         self.seq = seq
+        slot = num(batch.get("slot"))
+        events = as_list(batch.get("events"))
         touched = set()
-        for ev in batch.get("events") or []:
-            self.on_event(ev, slot)
-            if ev.get("mint"):
-                touched.add(ev["mint"])
-        self.on_fills(batch.get("fills"))
-        account = batch.get("account") or {}
-        held = {p["mint"]: p for p in account.get("positions") or [] if u64(p.get("token_amount")) > 0}
+        now = 0.0
+        for ev in events:
+            try:
+                self.on_event(ev, slot)
+            except Exception:
+                continue
+            if isinstance(ev, dict):
+                mint = sid(ev.get("mint"))
+                if mint is not None:
+                    touched.add(mint)
+                now = max(now, ts_of(ev))
+        try:
+            self.on_fills(batch.get("fills"))
+        except Exception:
+            pass
+        self._expire_pending()
+        account = as_dict(batch.get("account"))
+        held = self.positions_of(account)
         # sync intent with truth
         for mint in list(self.pos):
             if mint not in held and "buy" not in self.pending_mint.get(mint, ()):
                 del self.pos[mint]
-        now = 0
-        for ev in batch.get("events") or []:
-            now = max(now, ev.get("timestamp") or 0)
         if not now:
-            now = max([m.last_ts for m in self.mints.values()] or [0])
+            now = max([m.last_ts for m in self.mints.values()] or [0.0])
         if self.start_ts is None:
             self.start_ts = now
         elapsed_h = max(0.0, (now - self.start_ts) / 3600.0)
-        eq, cash = self.equity(account)
+        eq, cash = self.equity(account, held)
+        if not math.isfinite(eq) or eq < 0:
+            eq = float(self.capital)
         self.peak_equity = max(self.peak_equity, eq)
         net = eq - self.capital
         peak_net = self.peak_equity - self.capital
@@ -238,16 +389,25 @@ class Bot:
         orders = []
 
         def add_order(side, mint, amount, slip):
+            amount = num(amount)
             if len(orders) >= self.max_orders or amount <= 0:
                 return False
-            cid = "b%d-%d" % (seq, len(orders))
+            if side == "buy":
+                m = self.mints.get(mint)
+                if m is not None and m.rq > 0:
+                    # hard guard: never above 0.95% of real reserve
+                    amount = min(amount, m.rq * SOL * 0.0095)
+                if amount < 1:
+                    return False
+            tag = seq if isinstance(seq, int) else self.batch_no
+            cid = "b%d-%d" % (tag, len(orders))
             o = {"side": side, "client_id": cid, "mint": mint, "max_slippage_bps": slip}
             if side == "buy":
                 o["quote_lamports"] = str(int(amount))
             else:
                 o["token_amount"] = str(int(amount))
             orders.append(o)
-            self.pending[cid] = (side, mint, int(amount))
+            self.pending[cid] = (side, mint, int(amount), self.batch_no)
             self.pending_mint.setdefault(mint, set()).add(side)
             return True
 
@@ -258,11 +418,13 @@ class Bot:
                 continue
             if "sell" in self.pending_mint.get(mint, ()):
                 continue
-            tokens = u64(p.get("token_amount"))
-            cost = u64(p.get("cost_lamports"))
+            tokens = p["token_amount"]
+            cost = p["cost_lamports"]
             if tokens <= 0 or cost <= 0:
                 continue
             value = tokens * m.price
+            if not math.isfinite(value):
+                continue
             ratio = value / cost
             pos = self.pos.get(mint)
             if pos is None:
@@ -270,7 +432,15 @@ class Bot:
                 self.pos[mint] = pos
             pos.peak_ratio = max(pos.peak_ratio, ratio)
             age = now - pos.entry_ts
-            buy90, sell90, buyers90 = self.flow(m, now, 90)
+            # flow is only consulted by stall-flow and the pyramid add;
+            # compute it lazily so a huge tape cannot make exits O(n^2)
+            buy90 = sell90 = 0.0
+            buyers90 = 0
+            if (age > 540 and ratio < 1.04) or (
+                    not self.locked and pos.adds < 5 and ratio >= 1.08
+                    and m.price >= pos.last_add_price * 1.07
+                    and 18 <= m.rq <= 80 and cost < 0.24 * eq):
+                buy90, sell90, buyers90 = self.flow(m, now, 90)
             reason = None
             frac = 1.0
             if ratio <= 0.86:
@@ -319,7 +489,7 @@ class Bot:
         if (open_slots > 0 and cash > 0.15 * SOL and len(self.entry_times) < hourly_cap
                 and not (self.locked and not pace_relax)):
             cands = []
-            for mint_id in touched:
+            for mint_id in sorted(touched):
                 m = self.mints.get(mint_id)
                 if m is None:
                     continue
@@ -335,6 +505,10 @@ class Bot:
                 if age < 45 or age > 5400:
                     continue
                 if m.creator_sold > 0.6:
+                    continue
+                # cheap lane-range pre-filter before any flow scan:
+                # grad needs rq 25-78, dip 8-45, pace 4-70
+                if not (8 <= m.rq <= 78 or (pace_relax and 4 <= m.rq <= 70)):
                     continue
                 buy90, sell90, buyers90 = self.flow(m, now, 90)
                 buy300, sell300, buyers300 = self.flow(m, now, 300)
@@ -357,9 +531,9 @@ class Bot:
                 elif pace_relax and 4 <= m.rq <= 70 and net90 >= 0.25 and buyers90 >= 5:
                     lane = "pace"
                     score = net90
-                if lane:
+                if lane and math.isfinite(score):
                     cands.append((score, lane, m))
-            cands.sort(key=lambda x: -x[0])
+            cands.sort(key=lambda x: (-x[0], x[2].mint))
             for score, lane, m in cands[:open_slots]:
                 cap = m.rq * SOL * (self.cap_bps / 10000.0) * 0.95
                 base = {"grad": 0.42, "dip": 0.30, "pace": 0.12}[lane] * SOL
@@ -379,31 +553,52 @@ class Bot:
                      if k not in held and now - m.last_ts > 1800]
             for k in stale:
                 del self.mints[k]
+            if len(self.mints) > 8000:
+                oldest = sorted((m.last_ts, k) for k, m in self.mints.items()
+                                if k not in held)
+                for _, k in oldest[:len(self.mints) - 8000]:
+                    del self.mints[k]
         return {"type": "reply", "seq": seq, "orders": orders}
 
 
 def main():
     bot = None
     out = sys.stdout
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
+    stream = getattr(sys.stdin, "buffer", sys.stdin)
+    for raw in stream:
         try:
-            msg = json.loads(line)
-        except ValueError:
+            line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            kind = msg.get("type")
+            kind = kind.lower() if isinstance(kind, str) else ""
+            if kind == "hello" or (not kind and ("caps" in msg or "capital" in msg)):
+                bot = Bot(msg)
+            elif kind in ("done", "end"):
+                break
+            elif kind == "batch" or "events" in msg or "account" in msg:
+                if bot is None:
+                    bot = Bot({})
+                try:
+                    reply = bot.decide(msg)
+                except Exception:
+                    seq = msg.get("seq")
+                    if not isinstance(seq, (int, float, str)) or isinstance(seq, bool):
+                        seq = 0
+                    reply = {"type": "reply", "seq": seq, "orders": []}
+                out.write(json.dumps(reply, separators=(",", ":")) + "\n")
+                out.flush()
+        except BrokenPipeError:
+            return
+        except Exception:
             continue
-        kind = msg.get("type")
-        if kind == "hello":
-            bot = Bot(msg)
-        elif kind == "batch":
-            if bot is None:
-                bot = Bot({})
-            reply = bot.decide(msg)
-            out.write(json.dumps(reply, separators=(",", ":")) + "\n")
-            out.flush()
-        elif kind == "done":
-            break
 
 
 if __name__ == "__main__":
